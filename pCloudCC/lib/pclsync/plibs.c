@@ -37,6 +37,11 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stddef.h>
+#if defined(P_OS_POSIX)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define return_error(err) do {psync_error=err; return -1;} while (0)
 
@@ -2478,9 +2483,26 @@ int psync_debug(const char *file, const char *function, int unsigned line, int u
       break;
     }
   if (unlikely(!log)){
+#if defined(P_OS_POSIX)
+    /* DEBUG_FILE lives in world-writable /tmp and records file names, paths and
+     * the device id, and daemon mode runs under umask(0), so fopen(..., "a+")
+     * left it 0666: readable and writable by every account. Open it 0600, never
+     * through a symlink, only if it is a regular file we own, and tighten the
+     * mode of one created earlier. Otherwise run without a debug log. */
+    struct stat st;
+    int fd=open(DEBUG_FILE, O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW|O_CLOEXEC, 0600);
+    if (fd==-1)
+      return 1;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid!=getuid() ||
+        ((st.st_mode&077) && fchmod(fd, 0600)) || !(log=fdopen(fd, "a"))){
+      close(fd);
+      return 1;
+    }
+#else
     log=fopen(DEBUG_FILE, "a+");
     if (!log)
       return 1;
+#endif
   }
   psync_nanotime(&ts);
   time_format(ts.tv_sec, ts.tv_nsec, dttime);
