@@ -346,7 +346,15 @@ static psync_socket *get_connected_socket(){
       res=send_command(sock, method, params);
     }
     else if (user && pass && pass[0]){
-      if (digest){
+      /* Observed 2026-11-29: for a two factor account the API answers the digest
+       * login ("userinfo" + passworddigest) with a bare 2000 "Log in failed.",
+       * never 2297, so the TFA prompt is unreachable and a correct password looks
+       * wrong. A plain "userinfo" + password gets 1022 "Please provide 'code'".
+       * Only "login" + password still returns 2297 with the TFA token, and it is
+       * what pCloud's own web app uses now. The password travels inside the TLS
+       * session, so use "login" on TLS connections and keep the digest exchange
+       * for plaintext ones. */
+      if (digest && !psync_setting_get_bool(_PS(usessl))){
         res=get_userinfo_user_pass(sock, user, pass, osversion, appversion, deviceid, devicestring);
       }
       else{
