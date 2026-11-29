@@ -403,6 +403,21 @@ int clib::pclsync_lib::init()//std::string& username, std::string& password, std
   
   int isfsautostart = psync_get_bool_setting("autostartfs");
 
+  /* -p with no saved auth token: hand the typed password to the library before
+   * the first login attempt. Otherwise that attempt uses whatever an earlier -s
+   * run left in setting.pass, fails with BAD_LOGIN_DATA, and the prompt that
+   * follows silently replaces the password just typed. Only for the account the
+   * database already belongs to (a different -u is unlinked below), and a saved
+   * token still takes precedence over -p, as before. */
+  if (!password_.empty()){
+    char *linked_user=psync_get_username();
+    char *saved_auth=psync_get_string_value("auth");
+    if (linked_user && username_.compare(linked_user)==0 && (!saved_auth || !saved_auth[0]))
+      psync_set_user_pass(username_.c_str(), password_.c_str(), (int)save_pass_);
+    if (linked_user) psync_free(linked_user);
+    if (saved_auth) psync_free(saved_auth);
+  }
+
   psync_start_sync(status_change, event_handler);
   char * username_old = psync_get_username();
 
