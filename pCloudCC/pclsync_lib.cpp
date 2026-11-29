@@ -38,6 +38,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <string.h>
+#include <syslog.h>
 
 
 namespace cc  = console_client;
@@ -60,6 +61,18 @@ static std::string exec(const char* cmd) {
     return result;
 }
 
+/* Daemon mode closes stdout/stderr, so whatever was printed before an exit(1)
+ * was lost and systemd only recorded "status=1/FAILURE". Send it to syslog as
+ * well: journald files it under the unit, see
+ * `journalctl --user -u pcloudcc -t pcloudcc-daemon`. */
+static void daemon_fatal(const char *msg){
+  std::cout << msg << std::endl;
+  openlog("pcloudcc-daemon", LOG_PID, LOG_USER);
+  syslog(LOG_ERR, "%s", msg);
+  closelog();
+  exit(1);
+}
+
 char * clib::pclsync_lib::get_token(){
   return psync_get_token();
 }
@@ -76,10 +89,9 @@ void clib::pclsync_lib::get_cryptopass_from_console()
 
 void clib::pclsync_lib::do_get_pass_from_console(std::string& password)
 {
-  if (daemon_) {
-     std::cout << "Not able to read password when started as daemon." << std::endl;
-     exit(1);
-  }
+  if (daemon_)
+    daemon_fatal("Not able to read password when started as daemon: no usable saved "
+                 "login token. Re-authenticate interactively with -p -s.");
 #ifdef P_OS_POSIX
   termios oldt;
   tcgetattr(STDIN_FILENO, &oldt);
@@ -330,18 +342,27 @@ static void status_change(pstatus_t* status) {
       
     }
   }
+  else if (status->status==PSTATUS_BAD_LOGIN_TOKEN){
+    /* The saved auth token was rejected (2000 on a token login). There used to be
+     * no handler at all: the library then waits for credentials forever, so a
+     * daemon stayed alive without ever mounting and an interactive run sat
+     * silent. Exit loudly as a daemon; ask for the password interactively. */
+    if (clib::pclsync_lib::get_lib().is_daemon())
+      daemon_fatal("Saved login token rejected by pCloud (BAD_LOGIN_TOKEN). "
+                   "Re-authenticate interactively with -p -s.");
+    std::cout << "Saved login token rejected, log in again." << std::endl;
+    if (clib::pclsync_lib::get_lib().get_password().empty())
+      clib::pclsync_lib::get_lib().get_pass_from_console();
+    psync_set_user_pass(clib::pclsync_lib::get_lib().get_username().c_str(), clib::pclsync_lib::get_lib().get_password().c_str(), (int) clib::pclsync_lib::get_lib().save_pass_);
+  }
   else if (status->status==PSTATUS_TFA_REQUIRED){
-    if (clib::pclsync_lib::get_lib().is_daemon()){
-      std::cout << "TFA required but running as daemon; cannot prompt for code." << std::endl;
-      exit(1);
-    }
+    if (clib::pclsync_lib::get_lib().is_daemon())
+      daemon_fatal("TFA required but running as daemon; cannot prompt for code.");
     prompt_and_submit_tfa(true);
   }
   else if (status->status==PSTATUS_BAD_TFA_CODE){
-    if (clib::pclsync_lib::get_lib().is_daemon()){
-      std::cout << "Bad TFA code and running as daemon; cannot re-prompt." << std::endl;
-      exit(1);
-    }
+    if (clib::pclsync_lib::get_lib().is_daemon())
+      daemon_fatal("Bad TFA code and running as daemon; cannot re-prompt.");
     std::cout << "Code rejected, try again." << std::endl;
     prompt_and_submit_tfa(false);
   }
