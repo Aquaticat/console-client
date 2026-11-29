@@ -688,8 +688,13 @@ static psync_socket *get_connected_socket(){
       psync_sql_statement("DELETE FROM setting WHERE id='pass'");
     else
       psync_sql_statement("DELETE FROM setting WHERE id IN ('pass', 'auth')");
-    cres=psync_find_result(psync_find_result(res, "apiserver", PARAM_HASH), "binapi", PARAM_ARRAY);
-    if (cres->length)
+    /* tfa_login replies without "apiserver" (it ignores getapiserver), and
+     * psync_find_result() logs a CRITICAL ERROR for each missing key. The key is
+     * only a hint: keep the current API server when it is absent. */
+    cres=psync_check_result(res, "apiserver", PARAM_HASH);
+    if (cres)
+      cres=psync_check_result(cres, "binapi", PARAM_ARRAY);
+    if (cres && cres->length)
       psync_apipool_set_server(cres->array[0]->str);
     psync_free(res);
 
