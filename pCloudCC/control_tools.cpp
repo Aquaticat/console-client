@@ -30,33 +30,52 @@ enum command_ids_ {
 };
 
   
+/* SendCall() leaves ret and errm alone when the daemon closes the connection without
+ * an answer, so both start from a defined value: free() of an unset pointer aborted
+ * this client with "free(): invalid size". */
+static void print_failure(const char *what, int ret, const char *errm) {
+  std::cout << what << " failed. return is " << ret << " and message is "
+            << (errm ? errm : "(none)") << std::endl;
+}
+
+/* What SendCall() returns when the connection closed before any answer came. */
+static const int NO_ANSWER = -6;
+
 int start_crypto(const char * pass) {
-  int ret;
-  char* errm;
-  if (SendCall(STARTCRYPTO, pass, &ret, &errm))
-    std::cout << "Start Crypto failed. return is " << ret<< " and message is "<<errm << std::endl;
-  else 
+  int ret = 0;
+  char* errm = NULL;
+  int rc = SendCall(STARTCRYPTO, pass, &ret, &errm);
+  if (rc)
+    print_failure("Start Crypto", ret, errm);
+  else
     std::cout << "Crypto started. "<< std::endl;
-  free(errm);  
+  free(errm);
+  return rc;
 }
 int stop_crypto(){
-  int ret;
-  char* errm;
-  if (SendCall(STOPCRYPTO, "", &ret, &errm))
-    std::cout << "Stop Crypto failed. return is " << ret<< " and message is "<<errm << std::endl;
-  else 
+  int ret = 0;
+  char* errm = NULL;
+  int rc = SendCall(STOPCRYPTO, "", &ret, &errm);
+  if (rc)
+    print_failure("Stop Crypto", ret, errm);
+  else
     std::cout << "Crypto Stopped. "<< std::endl;
-  free(errm);  
+  free(errm);
+  return rc;
 }
 int finalize(){
-   int ret;
-  char* errm;
-  if (SendCall(FINALIZE, "", &ret, &errm))
-    std::cout << "Finalize failed. return is " << ret<< " and message is "<<errm << std::endl;
-  else 
+  int ret = 0;
+  char* errm = NULL;
+  int rc = SendCall(FINALIZE, "", &ret, &errm);
+  /* The daemon exits inside its finalize callback, so no answer is the success case. */
+  if (rc == NO_ANSWER)
+    rc = 0;
+  if (rc)
+    print_failure("Finalize", ret, errm);
+  else
     std::cout << "Exiting ..."<< std::endl;
-  
-  free(errm);  
+  free(errm);
+  return rc;
 }
 void process_commands()
 {
