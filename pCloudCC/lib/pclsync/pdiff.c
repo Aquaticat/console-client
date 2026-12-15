@@ -675,6 +675,8 @@ static psync_socket *get_connected_socket(){
 
     //If the flag is up, send a first login event to track the number of sucessful installs.
     if (isFirstLogin) {
+      char *eventError = NULL;
+
       debug(D_NOTICE, "This is a first login. Send the FIRST_LOGIN event. Token:[%s], User id: [%lu]", psync_my_auth, (unsigned long)userid);
       time_t rawtime;
       time(&rawtime);
@@ -697,7 +699,8 @@ static psync_socket *get_connected_socket(){
         P_OS_ID,
         rawtime,
         &params,
-        res);
+        &eventError);
+      psync_free(eventError);
     }
     else {
       debug(D_NOTICE, "Not a first login. Run sync event.");
