@@ -346,7 +346,15 @@ static psync_socket *get_connected_socket(){
       res=send_command(sock, method, params);
     }
     else if (user && pass && pass[0]){
-      if (digest){
+      /* Observed 2026-11-29: for a two factor account the API answers the digest
+       * login ("userinfo" + passworddigest) with a bare 2000 "Log in failed.",
+       * never 2297, so the TFA prompt is unreachable and a correct password looks
+       * wrong. A plain "userinfo" + password gets 1022 "Please provide 'code'".
+       * Only "login" + password still returns 2297 with the TFA token, and it is
+       * what pCloud's own web app uses now. The password travels inside the TLS
+       * session, so use "login" on TLS connections and keep the digest exchange
+       * for plaintext ones. */
+      if (digest && !psync_setting_get_bool(_PS(usessl))){
         res=get_userinfo_user_pass(sock, user, pass, osversion, appversion, deviceid, devicestring);
       }
       else{
@@ -481,6 +489,18 @@ static psync_socket *get_connected_socket(){
       else if (result==2237) {
         digest=0;
         continue;
+      }
+      else if (psync_my_2fa_code_type && psync_my_2fa_code[0]){
+        /* Unexpected error while a two factor code was pending. The API did not
+         * accept the code we just sent -- 1022 "Please provide 'code'" is what a
+         * malformed one gets. Keeping the code would resend it every
+         * PSYNC_SLEEP_BEFORE_RECONNECT forever, with no way for the user to
+         * correct it, so discard it and ask again. */
+        debug(D_WARNING, "got %lu while submitting a two factor code, discarding it", (unsigned long)result);
+        psync_my_2fa_code_type=0;
+        psync_my_2fa_code[0]=0;
+        psync_set_status(PSTATUS_TYPE_AUTH, PSTATUS_AUTH_BADCODE);
+        psync_wait_status(PSTATUS_TYPE_AUTH, PSTATUS_AUTH_PROVIDED);
       }
       else
         psync_milisleep(PSYNC_SLEEP_BEFORE_RECONNECT);
@@ -668,8 +688,13 @@ static psync_socket *get_connected_socket(){
       psync_sql_statement("DELETE FROM setting WHERE id='pass'");
     else
       psync_sql_statement("DELETE FROM setting WHERE id IN ('pass', 'auth')");
-    cres=psync_find_result(psync_find_result(res, "apiserver", PARAM_HASH), "binapi", PARAM_ARRAY);
-    if (cres->length)
+    /* tfa_login replies without "apiserver" (it ignores getapiserver), and
+     * psync_find_result() logs a CRITICAL ERROR for each missing key. The key is
+     * only a hint: keep the current API server when it is absent. */
+    cres=psync_check_result(res, "apiserver", PARAM_HASH);
+    if (cres)
+      cres=psync_check_result(cres, "binapi", PARAM_ARRAY);
+    if (cres && cres->length)
       psync_apipool_set_server(cres->array[0]->str);
     psync_free(res);
 

@@ -33,10 +33,12 @@
 
 #include <iostream>
 #include <string>
+#include <cctype>
 #include <termios.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <string.h>
+#include <syslog.h>
 
 
 namespace cc  = console_client;
@@ -59,6 +61,18 @@ static std::string exec(const char* cmd) {
     return result;
 }
 
+/* Daemon mode closes stdout/stderr, so whatever was printed before an exit(1)
+ * was lost and systemd only recorded "status=1/FAILURE". Send it to syslog as
+ * well: journald files it under the unit, see
+ * `journalctl --user -u pcloudcc -t pcloudcc-daemon`. */
+static void daemon_fatal(const char *msg){
+  std::cout << msg << std::endl;
+  openlog("pcloudcc-daemon", LOG_PID, LOG_USER);
+  syslog(LOG_ERR, "%s", msg);
+  closelog();
+  exit(1);
+}
+
 char * clib::pclsync_lib::get_token(){
   return psync_get_token();
 }
@@ -75,10 +89,9 @@ void clib::pclsync_lib::get_cryptopass_from_console()
 
 void clib::pclsync_lib::do_get_pass_from_console(std::string& password)
 {
-  if (daemon_) {
-     std::cout << "Not able to read password when started as daemon." << std::endl;
-     exit(1);
-  }
+  if (daemon_)
+    daemon_fatal("Not able to read password when started as daemon: no usable saved "
+                 "login token. Re-authenticate interactively with -p -s.");
 #ifdef P_OS_POSIX
   termios oldt;
   tcgetattr(STDIN_FILENO, &oldt);
@@ -163,8 +176,130 @@ static char const * status2string (uint32_t status){
     case PSTATUS_SCANNING: return "SCANNING";
     case PSTATUS_USER_MISMATCH: return "USER_MISMATCH";
     case PSTATUS_ACCOUT_EXPIRED: return "ACCOUT_EXPIRED";
+    case PSTATUS_TFA_REQUIRED: return "TFA_REQUIRED";
+    case PSTATUS_BAD_TFA_CODE: return "BAD_TFA_CODE";
     default :return "Unrecognized status";
   }
+}
+
+/* Keep in sync with psync_my_2fa_code in plibs.c, which is a char[32]; the
+ * library silently truncates anything longer. */
+static const size_t PSYNC_TFA_CODE_MAX=31;
+
+static std::string trim(const std::string &s){
+  size_t b=s.find_first_not_of(" \t\r\n");
+  if (b==std::string::npos)
+    return "";
+  return s.substr(b, s.find_last_not_of(" \t\r\n")-b+1);
+}
+
+static bool starts_with_ci(const std::string &s, const char *prefix){
+  size_t n=strlen(prefix);
+  if (s.size()<n)
+    return false;
+  for (size_t i=0; i<n; ++i)
+    if (tolower((unsigned char)s[i])!=tolower((unsigned char)prefix[i]))
+      return false;
+  return true;
+}
+
+/* Turns what the user typed at the prompt into what the API expects. An explicit
+ * 'r:' or 'recovery:' (any case) marks a recovery code; spaces and dashes inside
+ * the code are dropped. Returns false when the result cannot be a valid code, so
+ * the caller can re-prompt locally: the API answers a malformed code with a bare
+ * 1022 "Please provide 'code'", which is indistinguishable from a missing
+ * parameter and used to hang the login.
+ *
+ * The marker must carry its colon. A bare leading 'r' is far more likely a
+ * mistyped device code than a real recovery code -- codes sent to a device are
+ * six digits, while the recovery endpoint wants something longer -- and reading
+ * it as the marker only trades a local rejection for a pointless round trip that
+ * comes back 2012. Left alone, 'r341820' fails the digits check below and the
+ * user is pointed at the prefix. */
+static bool normalize_tfa_code(const std::string &input, std::string &out, int &is_recovery){
+  std::string code=trim(input);
+  is_recovery=1;
+
+  if (starts_with_ci(code, "recovery:"))
+    code.erase(0, 9);
+  else if (starts_with_ci(code, "r:"))
+    code.erase(0, 2);
+  else
+    is_recovery=0;
+
+  code=trim(code);
+  std::string stripped;
+  for (size_t i=0; i<code.size(); ++i)
+    if (code[i]!=' ' && code[i]!='-')
+      stripped+=code[i];
+
+  if (stripped.empty()){
+    std::cout << "No code entered." << std::endl;
+    return false;
+  }
+  if (stripped.size()>PSYNC_TFA_CODE_MAX){
+    std::cout << "That code is too long (" << stripped.size() << " characters, max "
+              << PSYNC_TFA_CODE_MAX << ")." << std::endl;
+    return false;
+  }
+  if (!is_recovery){
+    for (size_t i=0; i<stripped.size(); ++i)
+      if (!isdigit((unsigned char)stripped[i])){
+        std::cout << "A login code sent to a device is digits only. For a recovery code, "
+                     "prefix it with 'r:'." << std::endl;
+        return false;
+      }
+    if (stripped.size()<4 || stripped.size()>12){
+      std::cout << "A login code sent to a device is 6 digits." << std::endl;
+      return false;
+    }
+  }
+
+  out=stripped;
+  return true;
+}
+
+static void prompt_and_submit_tfa(bool request_code){
+  if (request_code){
+    plogged_device_list_t *devs=NULL;
+    int rc=psync_tfa_send_nofification(&devs);
+    if (rc==0 && devs && devs->entrycnt>0){
+      std::cout << "A login code was sent via notification to:" << std::endl;
+      for (uint32_t i=0; i<devs->entrycnt; ++i)
+        std::cout << "  - " << devs->devices[i].name << std::endl;
+      psync_free(devs);
+    } else {
+      if (devs) psync_free(devs);
+      char *country_code=NULL, *phone=NULL;
+      rc=psync_tfa_send_sms(&country_code, &phone);
+      if (rc==0){
+        std::cout << "A login code was sent via SMS";
+        if (country_code && phone)
+          std::cout << " to +" << country_code << " " << phone;
+        std::cout << "." << std::endl;
+      } else {
+        std::cout << "Could not auto-send a code (notification rc=" << rc
+                  << "). If you have a recovery code, enter it prefixed with 'r:'." << std::endl;
+      }
+      if (country_code) psync_free(country_code);
+      if (phone) psync_free(phone);
+    }
+  }
+  std::string code;
+  int is_recovery=0;
+  while (1){
+    std::cout << "Enter login code (prefix with 'r:' for recovery code): " << std::flush;
+    std::string line;
+    if (!std::getline(std::cin, line)){
+      std::cout << "No input available to read the login code from." << std::endl;
+      exit(1);
+    }
+    if (normalize_tfa_code(line, code, is_recovery))
+      break;
+  }
+  if (is_recovery)
+    std::cout << "Submitting as a recovery code." << std::endl;
+  psync_tfa_set_code(code.c_str(), 1 /*trust this device*/, is_recovery);
 }
 
 static void status_change(pstatus_t* status) {
@@ -206,6 +341,30 @@ static void status_change(pstatus_t* status) {
     }
       
     }
+  }
+  else if (status->status==PSTATUS_BAD_LOGIN_TOKEN){
+    /* The saved auth token was rejected (2000 on a token login). There used to be
+     * no handler at all: the library then waits for credentials forever, so a
+     * daemon stayed alive without ever mounting and an interactive run sat
+     * silent. Exit loudly as a daemon; ask for the password interactively. */
+    if (clib::pclsync_lib::get_lib().is_daemon())
+      daemon_fatal("Saved login token rejected by pCloud (BAD_LOGIN_TOKEN). "
+                   "Re-authenticate interactively with -p -s.");
+    std::cout << "Saved login token rejected, log in again." << std::endl;
+    if (clib::pclsync_lib::get_lib().get_password().empty())
+      clib::pclsync_lib::get_lib().get_pass_from_console();
+    psync_set_user_pass(clib::pclsync_lib::get_lib().get_username().c_str(), clib::pclsync_lib::get_lib().get_password().c_str(), (int) clib::pclsync_lib::get_lib().save_pass_);
+  }
+  else if (status->status==PSTATUS_TFA_REQUIRED){
+    if (clib::pclsync_lib::get_lib().is_daemon())
+      daemon_fatal("TFA required but running as daemon; cannot prompt for code.");
+    prompt_and_submit_tfa(true);
+  }
+  else if (status->status==PSTATUS_BAD_TFA_CODE){
+    if (clib::pclsync_lib::get_lib().is_daemon())
+      daemon_fatal("Bad TFA code and running as daemon; cannot re-prompt.");
+    std::cout << "Code rejected, try again." << std::endl;
+    prompt_and_submit_tfa(false);
   }
   if (status->status==PSTATUS_READY || status->status==PSTATUS_UPLOADING || status->status==PSTATUS_DOWNLOADING || status->status==PSTATUS_DOWNLOADINGANDUPLOADING){
     if (!cryptocheck){
@@ -264,6 +423,21 @@ int clib::pclsync_lib::init()//std::string& username, std::string& password, std
    
   
   int isfsautostart = psync_get_bool_setting("autostartfs");
+
+  /* -p with no saved auth token: hand the typed password to the library before
+   * the first login attempt. Otherwise that attempt uses whatever an earlier -s
+   * run left in setting.pass, fails with BAD_LOGIN_DATA, and the prompt that
+   * follows silently replaces the password just typed. Only for the account the
+   * database already belongs to (a different -u is unlinked below), and a saved
+   * token still takes precedence over -p, as before. */
+  if (!password_.empty()){
+    char *linked_user=psync_get_username();
+    char *saved_auth=psync_get_string_value("auth");
+    if (linked_user && username_.compare(linked_user)==0 && (!saved_auth || !saved_auth[0]))
+      psync_set_user_pass(username_.c_str(), password_.c_str(), (int)save_pass_);
+    if (linked_user) psync_free(linked_user);
+    if (saved_auth) psync_free(saved_auth);
+  }
 
   psync_start_sync(status_change, event_handler);
   char * username_old = psync_get_username();

@@ -3300,7 +3300,11 @@ void psync_fs_stop(){
 static void psync_signal_handler(int sig){
   debug(D_NOTICE, "got signal %d", sig);
   psync_fs_do_stop();
-  exit(1);
+  /* A requested shutdown (systemctl stop/restart sends SIGTERM, Ctrl-C SIGINT)
+   * that has just stopped the filesystem cleanly is a success. exit(1) made
+   * systemd record every stop as "status=1/FAILURE" and fire OnFailure= (a
+   * "pCloudDrive is DOWN" Slack alert) for a deliberate restart. */
+  exit(0);
 }
 
 #if IS_DEBUG
