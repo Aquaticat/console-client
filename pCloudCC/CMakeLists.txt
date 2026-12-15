@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 2.6)
+cmake_minimum_required(VERSION 3.5)
 project(pcloudcc)
 
 #INCLUDE(CPack)
@@ -71,5 +71,3 @@ link_directories(${PCLSYNC_PATH} ${MBEDTLS_PATH}/library ${SQLITE3_PATH} ${OVERL
 
 install(TARGETS pcloudcc RUNTIME DESTINATION bin)
 install(TARGETS pcloudcc_lib LIBRARY DESTINATION lib)
-
-
