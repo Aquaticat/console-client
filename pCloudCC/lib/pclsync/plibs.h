@@ -50,8 +50,12 @@
  {D_NOTICE, "NOTICE"}\
 }
 
+/* The build never sets DEBUG_LEVEL, so this default is what every daemon logs.
+   D_NOTICE wrote every file lookup and status change to DEBUG_FILE in /tmp, which is
+   RAM-backed on most systems: 2.3 GiB after 3.3 days on one workstation. D_WARNING keeps
+   IS_DEBUG and the assert checks exactly as before and drops only NOTICE lines. */
 #ifndef DEBUG_LEVEL
-#define DEBUG_LEVEL D_NOTICE
+#define DEBUG_LEVEL D_WARNING
 #endif
 
 #define IS_DEBUG (DEBUG_LEVEL>=D_WARNING)
