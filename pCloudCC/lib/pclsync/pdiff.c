@@ -402,7 +402,9 @@ static psync_socket *get_connected_socket(){
     result=psync_find_result(res, "result", PARAM_NUM)->num;
 
     if (unlikely(result)){
-      debug(D_NOTICE, "userinfo returned error %lu %s", (unsigned long)result, psync_find_result(res, "error", PARAM_STR)->str);
+      /* WARNING, not NOTICE: this line is the only place a rejected saved session is named,
+         and the default level now drops NOTICE lines. */
+      debug(D_WARNING, "userinfo returned error %lu %s", (unsigned long)result, psync_find_result(res, "error", PARAM_STR)->str);
       // here we only handle statuses that need to access the result
       if (result==2297){
         psync_free(psync_my_2fa_token);
